@@ -22,7 +22,7 @@ from homeassistant.components.conversation import (
 from homeassistant.components.conversation.chat_log import DATA_CHAT_LOGS
 from homeassistant.config_entries import ConfigSubentry
 from homeassistant.const import CONF_LLM_HASS_API, MATCH_ALL
-from homeassistant.core import HomeAssistant
+from homeassistant.core import Context, HomeAssistant
 from homeassistant.exceptions import TemplateError
 from homeassistant.helpers import intent, llm, template
 
@@ -64,8 +64,20 @@ class RecordingTool(llm.Tool):
 class StubAPI(llm.API):
     """Minimal LLM API the agent can resolve by id."""
 
-    def __init__(self, hass: HomeAssistant, tools: list[llm.Tool] | None = None) -> None:
-        super().__init__(hass=hass, id=API_ID, name="Stub API")
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        tools: list[llm.Tool] | None = None,
+        *,
+        api_id: str = API_ID,
+        requires_admin: bool = False,
+    ) -> None:
+        super().__init__(
+            hass=hass,
+            id=api_id,
+            name="Stub API",
+            requires_admin=requires_admin,
+        )
         self.tools = list(tools or [])
 
     async def async_get_api_instance(self, llm_context: llm.LLMContext) -> llm.APIInstance:
@@ -195,9 +207,20 @@ def make_user_input(
     )
 
 
-def register_api(hass: HomeAssistant, tools: list[llm.Tool] | None = None) -> StubAPI:
+def register_api(
+    hass: HomeAssistant,
+    tools: list[llm.Tool] | None = None,
+    *,
+    api_id: str = API_ID,
+    requires_admin: bool = False,
+) -> StubAPI:
     """Register the stub LLM API. Its tool list stays editable through the returned object."""
-    api = StubAPI(hass, tools)
+    api = StubAPI(
+        hass,
+        tools,
+        api_id=api_id,
+        requires_admin=requires_admin,
+    )
     llm.async_register_api(hass, api)
     return api
 
@@ -492,6 +515,42 @@ async def test_unknown_llm_api_error(hass: HomeAssistant):
     payload = result.response.as_dict()
     assert payload["data"]["code"] == intent.IntentResponseErrorCode.UNKNOWN.value
     assert payload["speech"]["plain"]["speech"].startswith("Error preparing LLM API")
+
+
+@pytest.mark.asyncio
+async def test_satellite_falls_back_when_admin_llm_api_is_unauthorized(hass: HomeAssistant):
+    register_api(hass)
+    register_api(hass, api_id="homeassistant", requires_admin=True)
+    agent = make_agent(
+        hass,
+        ScriptedClient(hass),
+        {CONF_LLM_HASS_API: [API_ID, "homeassistant"]},
+    )
+
+    result = await agent.async_process(
+        make_user_input(context=Context(), satellite_id="satellite-id")
+    )
+
+    payload = result.response.as_dict()
+    assert payload["speech"]["plain"]["speech"] == "hello from llm"
+
+
+@pytest.mark.asyncio
+async def test_satellite_reports_admin_only_llm_api_as_unauthorized(hass: HomeAssistant):
+    register_api(hass, api_id="homeassistant", requires_admin=True)
+    agent = make_agent(
+        hass,
+        ScriptedClient(hass),
+        {CONF_LLM_HASS_API: "homeassistant"},
+    )
+
+    result = await agent.async_process(
+        make_user_input(context=Context(), satellite_id="satellite-id")
+    )
+
+    payload = result.response.as_dict()
+    assert payload["data"]["code"] == intent.IntentResponseErrorCode.UNKNOWN.value
+    assert "unauthorized for this request" in payload["speech"]["plain"]["speech"]
 
 
 @pytest.mark.asyncio

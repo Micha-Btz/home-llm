@@ -10,7 +10,7 @@ from homeassistant.components.conversation.models import AbstractConversationAge
 from homeassistant.config_entries import ConfigEntry, ConfigSubentry
 from homeassistant.core import HomeAssistant
 from homeassistant.const import CONF_LLM_HASS_API, MATCH_ALL
-from homeassistant.exceptions import TemplateError, HomeAssistantError
+from homeassistant.exceptions import TemplateError, HomeAssistantError, Unauthorized
 from homeassistant.helpers import intent, llm
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
@@ -43,6 +43,44 @@ MAX_CACHED_SYSTEM_PROMPTS = 16
 # What Assist hears when a turn produced nothing worth speaking. Saying nothing at all looks like a
 # broken speaker, so the integration has always admitted it had nothing to report.
 NO_SPEECH_MESSAGE = "I don't have anything to say right now"
+
+
+async def _async_resolve_llm_api(
+    hass: HomeAssistant,
+    api_ids: str | list[str],
+    llm_context: llm.LLMContext,
+) -> tuple[llm.APIInstance | None, list[str]]:
+    """Resolve the APIs available to the current request."""
+    requested_ids = [api_ids] if isinstance(api_ids, str) else list(api_ids)
+    accessible_ids: list[str] = []
+    unauthorized_ids: list[str] = []
+
+    for api_id in requested_ids:
+        try:
+            await llm.async_get_api(hass, api_id, llm_context)
+        except Unauthorized:
+            unauthorized_ids.append(api_id)
+        except HomeAssistantError:
+            raise
+        else:
+            accessible_ids.append(api_id)
+
+    if not accessible_ids:
+        return None, unauthorized_ids
+
+    if len(requested_ids) == 1:
+        return await llm.async_get_api(hass, accessible_ids[0], llm_context), unauthorized_ids
+
+    llm_api = await llm.async_get_api(hass, accessible_ids, llm_context)
+
+    if unauthorized_ids:
+        _LOGGER.warning(
+            "Skipping unauthorized LLM API(s) %s; continuing with %s",
+            unauthorized_ids,
+            accessible_ids,
+        )
+
+    return llm_api, unauthorized_ids
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: LocalLLMConfigEntry, async_add_entities: AddConfigEntryEntitiesCallback) -> bool:
@@ -128,10 +166,35 @@ class LocalLLMAgent(ConversationEntity, AbstractConversationAgent, LocalLLMEntit
         api_id = options.get(CONF_LLM_HASS_API)
         if api_id:
             try:
-                llm_api = await llm.async_get_api(self.hass, api_id, llm_context)
+                llm_api, unauthorized_ids = await _async_resolve_llm_api(
+                    self.hass, api_id, llm_context
+                )
             except HomeAssistantError as err:
-                _LOGGER.error("Error getting LLM API %s: %s", api_id, err)
+                _LOGGER.error(
+                    "Error getting LLM API %s: %s (context user_id=%s, satellite_id=%s, device_id=%s)",
+                    api_id,
+                    err,
+                    "present" if llm_context.context and llm_context.context.user_id else "missing",
+                    user_input.satellite_id or "missing",
+                    llm_context.device_id or "missing",
+                )
                 return self._error_result(user_input, chat_log, intent.IntentResponseErrorCode.UNKNOWN, f"Error preparing LLM API: {err}")
+
+            if unauthorized_ids and llm_api is None:
+                _LOGGER.error(
+                    "LLM API(s) %s are unauthorized for this request (context user_id=%s, satellite_id=%s, device_id=%s). "
+                    "Admin-only APIs such as 'homeassistant' are unavailable to users or satellites without an authenticated user.",
+                    unauthorized_ids,
+                    "present" if llm_context.context and llm_context.context.user_id else "missing",
+                    user_input.satellite_id or "missing",
+                    llm_context.device_id or "missing",
+                )
+                return self._error_result(
+                    user_input,
+                    chat_log,
+                    intent.IntentResponseErrorCode.UNKNOWN,
+                    "Error preparing LLM API: requested API(s) are unauthorized for this request",
+                )
 
         try:
             system_prompt = self._get_system_prompt(chat_log, llm_api, options)
